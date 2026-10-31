@@ -1,7 +1,7 @@
 use blake3::Hash;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Error, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
@@ -19,7 +19,7 @@ const MAX_FILE_REPAIR_ATTEMPTS: usize = 10;
 
 static KNOWN_PEERS_LOCK: RwLock<()> = RwLock::new(());
 #[derive(Error, Debug)]
-enum KnownPeersError {
+pub enum KnownPeersError {
    #[error("Failed to check known peers file: {0}")]
    IoError(#[from] std::io::Error),
    #[error("Failed to parse peer id from known peers file: {0}")]
