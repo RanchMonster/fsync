@@ -2,15 +2,18 @@ pub mod auth;
 mod close_code;
 pub mod known_peer;
 mod network;
-use auth::{configure_client, configure_server, handle_incoming};
-use quinn::{Connection, Endpoint, Incoming};
+
 use std::collections::HashSet;
 use std::sync::LazyLock;
+
+use futures_util::{FutureExt, TryFutureExt};
+use quinn::{Connection, Endpoint, Incoming};
 use tokio::sync::RwLock;
 use tokio::task::{self};
 use tracing::{Instrument, instrument};
 
-use crate::p2p::auth::handle_connecting;
+use crate::p2p::auth::{auth_handshake, configure_client, configure_server};
+use crate::p2p::close_code::CloseCode;
 use crate::p2p::known_peer::{PeerId, get_known_peer};
 use crate::p2p::network::{Network, NetworkError, NetworkMember};
 use crate::{Config, asyncify};
@@ -35,16 +38,26 @@ fn log_on_disconnect(connection: &Connection, peer_id: PeerId) {
       .in_current_span(),
    );
 }
-fn handle_incoming_detached(incoming: Incoming) {
+
+fn handle_detached(connection: Connection) {
+   use CloseCode::AuthenticationFailure;
    task::spawn(async move {
-      // the error is handled for us via instrumentation on the functions
+      // the error logging is handled for us via instrumentation on the functions
       // see [tracing::instrument](https://docs.rs/tracing/latest/tracing/attr.instrument.html)
       // for more information
-      let Ok((connection, peer_id)) = handle_incoming(incoming).await else {
-         return;
+      let peer_id = match auth_handshake(&connection).await {
+         Ok(peer_id) => peer_id,
+         Err(error) => {
+            // if there was an error and the the connection is still open then the close packet is sent as authentication failure.
+            if connection.close_reason().is_none() {
+               connection.close(AuthenticationFailure.into(), error.to_string().as_bytes());
+            }
+            return;
+         }
       };
-      log_on_disconnect(&connection, peer_id);
-      todo!("pass the connection to the sync module");
+
+      log_on_disconnect(&connection, peer_id); // set the peer to log on disconnect
+      todo!("pass the connection to the sync module"); // doesn't exist in the scope of this branch
    });
 }
 
@@ -63,24 +76,19 @@ async fn network_handler<Member: NetworkMember + Send + Sync + 'static, Error: N
       if !asyncify!(get_known_peer, &peer_id)?.is_some() {
          continue;
       }
-      match network.connect(endpoint, member).await {
-         Ok(connecting) => {
-            let Ok((_connection, peer_id_from_auth)) = handle_connecting(connecting).await else {
-               continue;
-            };
-            if peer_id != peer_id_from_auth {
-               // this likely means that someone is up to no good
-               tracing::warn!("The peer id doesn't match the public peer id");
-            }
-            todo!("pass the connection to the sync module");
+
+      match network.connect(endpoint, member).await?.await {
+         Ok(connection) => {
+            tracing::info!(peer_id = %peer_id, "Connected to peer");
+            handle_detached(connection);
          }
          Err(err) => {
-            tracing::error!("Failed to connect to peer: {err}");
+            tracing::error!(peer_id = %peer_id, "Failed to connect to peer: {err}");
          }
       }
    }
 
-   todo!();
+   todo!("handle network events as they occur");
 }
 pub async fn is_connected(peer_id: &PeerId) -> bool {
    CONNECTED_PEERS.read().await.contains(peer_id)
@@ -122,6 +130,14 @@ pub async fn start_service(config: &'static Config) -> ! {
    loop {
       let accept = endpoint.accept().await.expect("Server closed unexpectedly");
       tracing::debug!("Accepted connection {accept:?}");
-      handle_incoming_detached(accept);
+      match accept.await {
+         Ok(connection) => {
+            handle_detached(connection);
+         }
+
+         Err(err) => {
+            tracing::error!("Failed to accept connection: {err}");
+         }
+      }
    }
 }
