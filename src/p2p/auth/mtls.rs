@@ -11,7 +11,10 @@
 //! [`configure_client`] skips server certificate validation entirely. Peer
 //! authenticity is instead established by the application-layer handshake in
 //! the parent `p2p_auth` module.
-use crate::{DATA_DIR, p2p::auth::PeerId};
+use crate::{
+   DATA_DIR,
+   p2p::{PROTOCOL_NAME, auth::PeerId},
+};
 use quinn::{
    ClientConfig, ServerConfig,
    crypto::rustls::{QuicClientConfig, QuicServerConfig},
@@ -26,7 +29,6 @@ use tracing::instrument;
 // not things that can be recovered from and I am just going to use tracing and likely panicing
 // further up the stack to handle these errors.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const PROTOCOL_NAME: &str = concat!("fsync", env!("CARGO_PKG_VERSION"));
 
 /// Returns the on-disk paths for the cached certificate and private key for
 /// the given name, creating the `DATA_DIR/certs` directory (permissioned

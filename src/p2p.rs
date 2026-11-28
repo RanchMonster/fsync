@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use futures_util::{FutureExt, TryFutureExt};
+use quinn::crypto::rustls::HandshakeData;
 use quinn::{Connection, Endpoint, Incoming};
 use tokio::sync::RwLock;
 use tokio::task::{self};
@@ -38,10 +39,72 @@ fn log_on_disconnect(connection: &Connection, peer_id: PeerId) {
       .in_current_span(),
    );
 }
+/// Errors that can occur when checking whether a peer speaks a compatible
+/// protocol version.
+#[derive(Debug, thiserror::Error)]
+enum CompatibilityError {
+   #[error("peer did not negotiate an application protocol")]
+   MissingProtocol,
+   #[error("peer negotiated an application protocol that is not valid UTF-8")]
+   InvalidProtocol,
+   #[error("incompatible peer protocol {peer:?} (ours is {ours:?}); major versions must match")]
+   Incompatible { peer: String, ours: String },
+}
+
+/// Returns the major version of a protocol name such as `fsync/0` or of a
+/// version string such as `0.1.0`.
+fn major_version(protocol: &str) -> &str {
+   let version = protocol
+      .rsplit_once('/')
+      .map_or(protocol, |(_, version)| version);
+   version.split('.').next().unwrap_or(version)
+}
+
+/// Returns the application protocol negotiated during the TLS handshake.
+///
+/// This is available as soon as the connection is established, which is before
+/// the application-level auth handshake runs.
+fn negotiated_protocol(connection: &Connection) -> Option<Vec<u8>> {
+   let handshake_data = connection.handshake_data()?;
+   let handshake_data = handshake_data.downcast::<HandshakeData>().ok()?;
+   handshake_data.protocol
+}
+
+/// Checks that the peer speaks a compatible major protocol version.
+///
+/// This runs before [`auth_handshake`] so that peers on an incompatible major
+/// version are rejected without exposing the authentication or pairing
+/// exchange. Minor and patch versions are allowed to differ; only the major
+/// version has to match.
+fn do_compatibility_check(connection: &Connection) -> Result<(), CompatibilityError> {
+   let protocol = negotiated_protocol(connection).ok_or(CompatibilityError::MissingProtocol)?;
+   let protocol =
+      std::str::from_utf8(&protocol).map_err(|_| CompatibilityError::InvalidProtocol)?;
+
+   let peer_major = major_version(protocol);
+   let our_major = major_version(PROTOCOL_NAME);
+   if peer_major != our_major {
+      return Err(CompatibilityError::Incompatible {
+         peer: protocol.to_owned(),
+         ours: PROTOCOL_NAME.to_owned(),
+      });
+   }
+
+   Ok(())
+}
 
 fn handle_detached(connection: Connection) {
-   use CloseCode::AuthenticationFailure;
+   use CloseCode::{AuthenticationFailure, InvalidProtocol};
    task::spawn(async move {
+      // Reject peers on an incompatible major version before authenticating them.
+      if let Err(error) = do_compatibility_check(&connection) {
+         tracing::warn!("Peer failed compatibility check: {error}");
+         if connection.close_reason().is_none() {
+            connection.close(InvalidProtocol.into(), error.to_string().as_bytes());
+         }
+         return;
+      }
+
       // the error logging is handled for us via instrumentation on the functions
       // see [tracing::instrument](https://docs.rs/tracing/latest/tracing/attr.instrument.html)
       // for more information
@@ -139,5 +202,23 @@ pub async fn start_service(config: &'static Config) -> ! {
             tracing::error!("Failed to accept connection: {err}");
          }
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn major_version_ignores_minor_and_patch_versions() {
+      assert_eq!(major_version("fsync/0"), "0");
+      assert_eq!(major_version("fsync/0.1.0"), "0");
+      assert_eq!(major_version("fsync/0.9.9"), "0");
+      assert_eq!(major_version("0.1.0"), "0");
+   }
+
+   #[test]
+   fn major_version_distinguishes_different_majors() {
+      assert_ne!(major_version("fsync/0.9.9"), major_version("fsync/1.0.0"));
    }
 }
