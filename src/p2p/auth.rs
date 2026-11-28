@@ -241,6 +241,24 @@ where
    with_timeout(PAIRING_ATTEMPT_TIMEOUT, fut).await
 }
 
+/// Waits for the peer to finish the handshake stream after authentication has
+/// succeeded.
+///
+/// The peer is authenticated at this point, so a peer that stalls or closes the
+/// stream unexpectedly must not fail the handshake or close the connection; we
+/// simply stop waiting and keep the connection alive.
+async fn wait_for_handshake_stream_end(channel_tx: SendStream) {
+   match tokio::time::timeout(HANDSHAKE_TIMEOUT, channel_tx.stopped()).await {
+      Ok(Ok(_)) => {}
+      Ok(Err(error)) => {
+         tracing::warn!("peer stopped the handshake stream unexpectedly: {error}");
+      }
+      Err(_) => {
+         tracing::debug!("handshake stream was not stopped within the timeout");
+      }
+   }
+}
+
 /// Client side of the pairing exchange: submits pairing codes to a peer that
 /// asked to pair with us and accepts the connection once one is accepted.
 ///
@@ -279,8 +297,6 @@ pub async fn pair_peer(
 
    while connect_attempts < MAX_PAIRING_ATTEMPTS && connection.close_reason().is_none() {
       let pair_code = get_pairing_key().ok_or(NoPairingKey)?;
-
-      tracing::debug!("Attempting pairing with code: {}", pair_code);
 
       channel_tx
          .write_all(format!("{pair_code}").as_bytes())
@@ -334,6 +350,8 @@ async fn handle_client(connection: &Connection) -> Result<PeerId> {
    channel_tx.write_all(AuthCommands::INIT).await?;
    let peer_id = peer_key_hash(&connection)?;
 
+   validate_peer(peer_id).await?;
+
    let mut response_code = [0u8; AuthCommands::ACCEPT.len()];
 
    with_handshake_timeout(channel_rx.read_exact(&mut response_code)).await?;
@@ -363,8 +381,6 @@ async fn handle_pairing(
          .parse::<PairingKey>()
          .map_err(|_| InvalidAuthData)?;
 
-      tracing::debug!("Incoming Pair code: {}", pair_code);
-
       if let Ok(true) = validate_pair_code(pair_code) {
          let peer_id = peer_key_hash(&connection)?;
          let peer_name = get_peer_cert_name(&connection)
@@ -373,23 +389,20 @@ async fn handle_pairing(
          asyncify!(add_known_peer, &peer_id, &peer_name)?;
 
          channel_tx.write_all(AuthCommands::ACCEPT).await?;
-         // Wait for the client to finish the handshake stream, but don't let a
-         // stalled client pin this task: on timeout keep the (now
-         // authenticated) connection alive.
-         match tokio::time::timeout(HANDSHAKE_TIMEOUT, channel_tx.stopped()).await {
-            Ok(result) => {
-               if let Err(error) = result {
-                  tracing::warn!("peer stopped the handshake stream unexpectedly: {error}");
-               }
-            }
-            Err(_) => {
-               tracing::debug!("handshake stream was not stopped within the timeout");
-            }
-         }
+         wait_for_handshake_stream_end(channel_tx).await;
          return Ok(peer_id);
       }
+
+      // Tell the client this code was wrong so it can try another one instead
+      // of blocking until the pairing timeout expires.
+      channel_tx.write_all(AuthCommands::REJECT).await?;
       connect_attempts += 1;
    }
+
+   // Let the client observe the final REJECT before the caller closes the
+   // connection; closing immediately can discard data still queued on the
+   // stream, which would hide TooManyPairingAttempts behind a stream error.
+   let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, channel_tx.stopped()).await;
    Err(TooManyPairingAttempts)
 }
 async fn handle_server(connection: &Connection) -> Result<PeerId> {
@@ -410,10 +423,7 @@ async fn handle_server(connection: &Connection) -> Result<PeerId> {
       validate_peer(peer_id).await?;
       channel_tx.write_all(AuthCommands::ACCEPT).await?;
 
-      // Wait for the client to finish the handshake stream, but don't let a
-      // stalled client pin this task: on timeout keep the (now authenticated)
-      // connection alive.
-      with_handshake_timeout(channel_tx.stopped()).await?;
+      wait_for_handshake_stream_end(channel_tx).await;
       return Ok(peer_id);
    } else if mode_buf == AuthCommands::PAIR {
       return handle_pairing(connection, channel_tx, channel_rx).await;
