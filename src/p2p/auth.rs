@@ -14,14 +14,11 @@
 //! [`authenticate_client_side`] and [`initiate_pairing`] are the client entry
 //! points; [`pair_peer`] runs the shared pairing exchange over a
 //! bidirectional stream once it is established.
-use crate::p2p::{
-   close_code::CloseCode,
-   known_peer::{KnownPeersError, add_known_peer, get_known_peer},
-};
+use crate::p2p::known_peer::{KnownPeersError, add_known_peer, get_known_peer};
 use quinn::{
-   ApplicationClose, Connecting, Connection, ConnectionClose,
-   ConnectionError::{self, ApplicationClosed},
-   Incoming, ReadError, ReadExactError, RecvStream, SendStream, StoppedError, VarInt, WriteError,
+   Connection,
+   ConnectionError::{self},
+   ReadError, ReadExactError, RecvStream, SendStream, Side, StoppedError, WriteError,
 };
 use std::{
    io::{Read, Write},
@@ -30,6 +27,7 @@ use std::{
 use thiserror::Error;
 use tracing::instrument;
 
+use crate::p2p::close_code::CloseCode;
 use crate::{
    asyncify,
    p2p::{PeerId, auth::pairing_key::load_pairing_key},
@@ -117,7 +115,7 @@ const MAX_PAIRING_ATTEMPTS: usize = 5;
 /// Returns [`AuthError::NoPeerIdentity`] if the connection has no peer identity or the
 /// identity is not a valid certificate chain.
 #[instrument(skip(connection))]
-fn peer_key_hash(connection: &Connection) -> Result<PeerId, AuthError> {
+pub fn peer_key_hash(connection: &Connection) -> Result<PeerId, AuthError> {
    use AuthError::{InvalidPeerIdentity, NoPeerIdentity};
    let identity = connection.peer_identity().ok_or(NoPeerIdentity)?;
 
@@ -164,7 +162,7 @@ async fn validate_peer(peer_id: PeerId) -> Result<(), AuthError> {
    use AuthError::UnknownPeer;
 
    if !asyncify!(get_known_peer, &peer_id)?.is_some() {
-      return Err(UnknownPeer.into());
+      return Err(UnknownPeer);
    }
 
    Ok(())
@@ -259,9 +257,9 @@ where
 /// while awaiting a response, [`AuthError::HandshakeTimeout`] if a step of the
 /// exchange does not complete in time, and [`AuthError`] for stream and
 /// connection failures.
-#[instrument(skip(connecting, get_pairing_key), err)]
+#[instrument(skip(connection, get_pairing_key), err)]
 pub async fn pair_peer(
-   connecting: Connecting, get_pairing_key: impl Fn() -> Option<PairingKey> + Send + Sync,
+   connection: Connection, get_pairing_key: impl Fn() -> Option<PairingKey> + Send + Sync,
 ) -> Result<()> {
    use AuthError::{InvalidAuthData, NoPairingKey, TooManyPairingAttempts};
 
@@ -269,10 +267,6 @@ pub async fn pair_peer(
       AuthCommands::REJECT.len() == AuthCommands::ACCEPT.len(),
       "Reject and Accept codes must be the same length"
    );
-
-   let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
-      .await
-      .map_err(|_| AuthError::HandshakeTimeout)??;
 
    let (mut channel_tx, mut channel_rx) = with_handshake_timeout(connection.open_bi()).await?;
 
@@ -304,13 +298,13 @@ pub async fn pair_peer(
       }
 
       if response_code != AuthCommands::REJECT {
-         return Err(InvalidAuthData.into());
+         return Err(InvalidAuthData);
       }
 
       connect_attempts += 1;
    }
 
-   Err(TooManyPairingAttempts.into())
+   Err(TooManyPairingAttempts)
 }
 
 /// Client side of the authenticated handshake: announces that we are a known
@@ -329,39 +323,34 @@ pub async fn pair_peer(
 /// server explicitly rejects this connection by closing with an
 /// authentication-failure close code, whether that close lands mid-read or
 /// after the response has been read.
-#[instrument(skip(connecting), err)]
-pub async fn handle_connecting(connecting: Connecting) -> Result<ValidatedPeer> {
+async fn handle_client(connection: &Connection) -> Result<PeerId> {
    const _: () = assert!(
       AuthCommands::INIT.len() == AuthCommands::PAIR.len(),
       "Init and Pair codes must be the same length"
    );
-   let connection = with_handshake_timeout(async { connecting.await }).await?;
 
-   reject_on_error(connection, async |connection| {
-      let (mut channel_tx, mut channel_rx) = with_handshake_timeout(connection.open_bi()).await?;
+   let (mut channel_tx, mut channel_rx) = with_handshake_timeout(connection.open_bi()).await?;
 
-      channel_tx.write_all(AuthCommands::INIT).await?;
-      let peer_id = peer_key_hash(&connection)?;
+   channel_tx.write_all(AuthCommands::INIT).await?;
+   let peer_id = peer_key_hash(&connection)?;
 
-      let mut response_code = [0u8; AuthCommands::ACCEPT.len()];
+   let mut response_code = [0u8; AuthCommands::ACCEPT.len()];
 
-      with_handshake_timeout(channel_rx.read_exact(&mut response_code)).await?;
+   with_handshake_timeout(channel_rx.read_exact(&mut response_code)).await?;
 
-      if response_code != AuthCommands::ACCEPT {
-         // The server refused the handshake: wait (bounded) for it to close so
-         // we can surface the reason, but don't let a server that refuses to
-         // close pin this task indefinitely.
-         return Err(AuthError::HandshakeTimeout.into());
-      }
+   if response_code != AuthCommands::ACCEPT {
+      // The server refused the handshake: wait (bounded) for it to close so
+      // we can surface the reason, but don't let a server that refuses to
+      // close pin this task indefinitely.
+      return Err(AuthError::HandshakeTimeout);
+   }
 
-      Ok((connection, peer_id))
-   })
-   .await
+   Ok(peer_id)
 }
 
 async fn handle_pairing(
-   connection: Connection, mut channel_tx: SendStream, mut channel_rx: RecvStream,
-) -> Result<ValidatedPeer> {
+   connection: &Connection, mut channel_tx: SendStream, mut channel_rx: RecvStream,
+) -> Result<PeerId> {
    use AuthError::{InvalidAuthData, TooManyPairingAttempts};
    let mut connect_attempts = 0;
    let mut hex_encoded_pair_code = [0; 64];
@@ -397,13 +386,40 @@ async fn handle_pairing(
                tracing::debug!("handshake stream was not stopped within the timeout");
             }
          }
-         return Ok((connection, peer_id));
+         return Ok(peer_id);
       }
       connect_attempts += 1;
    }
-   Err(TooManyPairingAttempts.into())
+   Err(TooManyPairingAttempts)
 }
+async fn handle_server(connection: &Connection) -> Result<PeerId> {
+   use AuthError::InvalidAuthData;
 
+   const _: () = assert!(AuthCommands::INIT.len() == AuthCommands::PAIR.len());
+
+   let (mut channel_tx, mut channel_rx) = with_handshake_timeout(connection.accept_bi()).await?;
+
+   let mut mode_buf = [0u8; AuthCommands::INIT.len()];
+   with_handshake_timeout(channel_rx.read_exact(&mut mode_buf)).await?;
+
+   tracing::debug!("Mode: {}", String::from_utf8_lossy(&mode_buf));
+
+   if mode_buf == AuthCommands::INIT {
+      let peer_id = peer_key_hash(&connection)?;
+
+      validate_peer(peer_id).await?;
+      channel_tx.write_all(AuthCommands::ACCEPT).await?;
+
+      // Wait for the client to finish the handshake stream, but don't let a
+      // stalled client pin this task: on timeout keep the (now authenticated)
+      // connection alive.
+      with_handshake_timeout(channel_tx.stopped()).await?;
+      return Ok(peer_id);
+   } else if mode_buf == AuthCommands::PAIR {
+      return handle_pairing(connection, channel_tx, channel_rx).await;
+   }
+   Err(InvalidAuthData)
+}
 /// Server side of the handshake: accepts an incoming QUIC connection and
 /// authenticates it.
 ///
@@ -415,8 +431,7 @@ async fn handle_pairing(
 ///
 /// # Arguments
 ///
-/// * `incoming` - the incoming connection attempt to accept.
-/// * `pair_mode` - the pairing mode used to handle `PAIR` requests.
+/// * `connection` - the connection to authenticate.
 ///
 /// # Errors
 ///
@@ -424,38 +439,11 @@ async fn handle_pairing(
 /// the pairing is rejected, an invalid command is received, or a stream or
 /// connection fails. On a handshake timeout the connection is closed with
 /// [`CloseCode::Timeout`].
-#[instrument(skip(incoming), err)]
-pub async fn handle_incoming(incoming: Incoming) -> Result<ValidatedPeer> {
-   use AuthError::InvalidAuthData;
-
-   const _: () = assert!(AuthCommands::INIT.len() == AuthCommands::PAIR.len());
-   let connection = with_handshake_timeout(async { incoming.await }).await?;
-
-   reject_on_error(connection, async |connection| {
-      // No connection object exists before `incoming` resolves, so the first
-      // timeout above can't close the connection; the rest can.
-      let (mut channel_tx, mut channel_rx) = with_handshake_timeout(connection.accept_bi()).await?;
-
-      let mut mode_buf = [0u8; AuthCommands::INIT.len()];
-      with_handshake_timeout(channel_rx.read_exact(&mut mode_buf)).await?;
-
-      tracing::debug!("Mode: {}", String::from_utf8_lossy(&mode_buf));
-
-      if mode_buf == AuthCommands::INIT {
-         let peer_id = peer_key_hash(&connection)?;
-
-         validate_peer(peer_id).await?;
-         channel_tx.write_all(AuthCommands::ACCEPT).await?;
-
-         // Wait for the client to finish the handshake stream, but don't let a
-         // stalled client pin this task: on timeout keep the (now authenticated)
-         // connection alive.
-         with_handshake_timeout(channel_tx.stopped()).await?;
-         return Ok((connection, peer_id));
-      } else if mode_buf == AuthCommands::PAIR {
-         return handle_pairing(connection, channel_tx, channel_rx).await;
-      }
-      Err(InvalidAuthData.into())
-   })
-   .await
+#[instrument(skip(connection), err)]
+pub async fn auth_handshake(connection: &Connection) -> Result<PeerId> {
+   use Side::{Client, Server};
+   match connection.side() {
+      Client => handle_client(connection).await,
+      Server => handle_server(connection).await,
+   }
 }
