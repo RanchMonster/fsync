@@ -14,24 +14,22 @@
 //! [`authenticate_client_side`] and [`initiate_pairing`] are the client entry
 //! points; [`pair_peer`] runs the shared pairing exchange over a
 //! bidirectional stream once it is established.
-use crate::p2p::known_peer::{KnownPeersError, add_known_peer, get_known_peer};
-use quinn::{
-   Connection,
-   ConnectionError::{self},
-   ReadError, ReadExactError, RecvStream, SendStream, Side, StoppedError, WriteError,
-};
-use std::{
-   io::{Read, Write},
-   time::Duration,
-};
-use thiserror::Error;
-use tracing::instrument;
-
-use crate::p2p::close_code::CloseCode;
 use crate::{
    asyncify,
-   p2p::{PeerId, auth::pairing_key::load_pairing_key},
+   p2p::{
+      PeerId,
+      auth::pairing_key::load_pairing_key,
+      close_code::CloseCode,
+      known_peer::{KnownPeersError, add_known_peer, get_known_peer},
+   },
 };
+use quinn::{
+   Connection, ConnectionError, ReadError, ReadExactError, RecvStream, SendStream, Side,
+   StoppedError, WriteError,
+};
+use std::time::Duration;
+use thiserror::Error;
+use tracing::instrument;
 
 mod mtls;
 mod pairing_key;
