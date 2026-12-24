@@ -8,19 +8,43 @@ use std::{fs::create_dir_all, path::PathBuf, sync::LazyLock};
 #[cfg(debug_assertions)]
 use std::fs::remove_dir_all;
 
-/// The asyncfiy macro is a convenience macro for wrapping a sync function in a tokio blocing task
-/// This is useful for testing and for making the code more readable
+/// The asyncify macro is a convenience macro for wrapping a sync function or
+/// closure in a tokio blocking task.
+/// This is useful for testing and for making the code more readable.
 #[macro_export]
 macro_rules! asyncify {
-
-   ($func:expr) => {{
-      tokio::task::spawn_blocking(move || $func)
+   // Zero-argument closure literals: asyncify!(|| { ... })
+   (|| $($body:tt)*) => {{
+      tokio::task::spawn_blocking(move || { $($body)* })
          .await
          .expect("Thread panicked unexpectedly")
    }};
 
-   ($func:expr, $($arg:expr),*) => {{
+   (move || $($body:tt)*) => {{
+      tokio::task::spawn_blocking(move || { $($body)* })
+         .await
+         .expect("Thread panicked unexpectedly")
+   }};
+
+   // Functions and callable variables: asyncify!(func) / asyncify!(func, arg1, arg2)
+   ($func:ident $(:: $segment:ident)* $(,)?) => {{
+      tokio::task::spawn_blocking(move || $func$(::$segment)*())
+         .await
+         .expect("Thread panicked unexpectedly")
+   }};
+
+   // Closures and other expressions called with arguments:
+   // asyncify!(|a, b| a + b, 1, 2)
+   ($func:expr, $($arg:expr),+ $(,)?) => {{
       tokio::task::spawn_blocking(move || $func($($arg),*))
+         .await
+         .expect("Thread panicked unexpectedly")
+   }};
+
+   // Already-invoked functions and other expressions:
+   // asyncify!(func(arg1, arg2))
+   ($expr:expr $(,)?) => {{
+      tokio::task::spawn_blocking(move || $expr)
          .await
          .expect("Thread panicked unexpectedly")
    }};
