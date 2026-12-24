@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(unix)]
@@ -19,31 +20,40 @@ pub enum Error {
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
+#[derive(Debug, Serialize, Deserialize)]
 struct Insertion {
+   #[serde(with = "sanitized_path")]
    path: PathBuf,
    position: usize,
    data: Vec<u8>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
 struct Deletion {
+   #[serde(with = "sanitized_path")]
    path: PathBuf,
    position: usize,
    end: usize,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
 struct Rename {
+   #[serde(with = "sanitized_path")]
    old_path: PathBuf,
+   #[serde(with = "sanitized_path")]
    new_path: PathBuf,
 }
 
 /// This enum represents a change for a synced files
+#[derive(Debug, Serialize, Deserialize)]
 enum Event {
    Insert(Insertion),
    Delete(Deletion),
    Rename(Rename),
-   Remove(PathBuf),
+   Remove(#[serde(with = "sanitized_path")] PathBuf),
 }
 
+#[derive(Debug, Serialize, Deserialize)]
 struct SyncEvent {
    changes: Event,
    hash: Hash,
@@ -163,6 +173,33 @@ fn sanitize_path(path: PathBuf) -> PathBuf {
 
    let s = std::str::from_utf8(&out).expect("sanitized path is valid UTF-8");
    PathBuf::from(s)
+}
+
+mod sanitized_path {
+   use std::path::PathBuf;
+
+   use serde::{Deserialize, Deserializer, Serializer};
+
+   use super::sanitize_path;
+
+   pub fn serialize<S>(path: &PathBuf, serializer: S) -> Result<S::Ok, S::Error>
+   where
+      S: Serializer,
+   {
+      let sanitized = sanitize_path(path.clone());
+      serializer.serialize_str(
+         sanitized
+            .to_str()
+            .expect("sanitized path is valid UTF-8"),
+      )
+   }
+
+   pub fn deserialize<'de, D>(deserializer: D) -> Result<PathBuf, D::Error>
+   where
+      D: Deserializer<'de>,
+   {
+      PathBuf::deserialize(deserializer)
+   }
 }
 
 /// Policy knob: characters that are unsafe on either Windows or Unix.
