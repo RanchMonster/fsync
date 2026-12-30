@@ -272,7 +272,7 @@ impl<'de> Deserialize<'de> for FsyncSafePath {
 #[cfg(test)]
 mod tests {
    use super::*;
-   use crate::sync::{Deletion, Event, Insertion, Rename};
+   use crate::sync::Event;
    use std::ffi::OsString;
    #[cfg(unix)]
    use std::os::unix::ffi::OsStringExt;
@@ -422,38 +422,47 @@ mod tests {
 
    #[test]
    fn serde_sanitizes_paths() {
-      let insertion = Event::Insert(Insertion {
-         path: FsyncSafePath::new("a<b").unwrap(),
+      let insertion = Event::Insert {
+         target: FsyncSafePath::new("a<b").unwrap(),
          position: 1,
-         data: vec![2, 3],
-      });
+         size: 2,
+      };
       let bytes = postcard::to_allocvec(&insertion).unwrap();
-      let Event::Insert(insertion) = postcard::from_bytes(&bytes).unwrap() else {
+      let Event::Insert {
+         target,
+         position,
+         size,
+      } = postcard::from_bytes(&bytes).unwrap()
+      else {
          panic!("expected insertion event");
       };
-      assert_eq!(insertion.path.as_str(), "a%3Cb");
+      assert_eq!(target.as_str(), "a%3Cb");
+      assert_eq!(position, 1);
+      assert_eq!(size, 2);
 
-      let deletion = Event::Delete(Deletion {
-         path: FsyncSafePath::new("a:b").unwrap(),
-         position: 1,
+      let deletion = Event::Delete {
+         target: FsyncSafePath::new("a:b").unwrap(),
+         start: 1,
          end: 2,
-      });
+      };
       let bytes = postcard::to_allocvec(&deletion).unwrap();
-      let Event::Delete(deletion) = postcard::from_bytes(&bytes).unwrap() else {
+      let Event::Delete { target, start, end } = postcard::from_bytes(&bytes).unwrap() else {
          panic!("expected deletion event");
       };
-      assert_eq!(deletion.path.as_str(), "a%3Ab");
+      assert_eq!(target.as_str(), "a%3Ab");
+      assert_eq!(start, 1);
+      assert_eq!(end, 2);
 
-      let rename = Event::Rename(Rename {
-         old_path: FsyncSafePath::new("a?b").unwrap(),
-         new_path: FsyncSafePath::new("c*d").unwrap(),
-      });
+      let rename = Event::Rename {
+         from: FsyncSafePath::new("a?b").unwrap(),
+         to: FsyncSafePath::new("c*d").unwrap(),
+      };
       let bytes = postcard::to_allocvec(&rename).unwrap();
-      let Event::Rename(rename) = postcard::from_bytes(&bytes).unwrap() else {
+      let Event::Rename { from, to } = postcard::from_bytes(&bytes).unwrap() else {
          panic!("expected rename event");
       };
-      assert_eq!(rename.old_path.as_str(), "a%3Fb");
-      assert_eq!(rename.new_path.as_str(), "c%2Ad");
+      assert_eq!(from.as_str(), "a%3Fb");
+      assert_eq!(to.as_str(), "c%2Ad");
 
       let remove = Event::Remove(FsyncSafePath::new("a|b").unwrap());
       let bytes = postcard::to_allocvec(&remove).unwrap();
