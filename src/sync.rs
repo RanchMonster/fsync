@@ -1,274 +1,280 @@
-use blake3::Hash;
-use std::ffi::OsString;
-use std::io::{Read, Seek, Write};
-use std::path::{Path, PathBuf};
+mod fs_path;
+mod fs_watcher;
+mod peer_stream;
+
+use std::collections::hash_map::Keys;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
+
+use quinn::{Connection, Side, StoppedError, VarInt};
+use quinn::{ReadError, ReadExactError, ReadToEndError, RecvStream};
+use quinn::{SendStream, WriteError};
+
+use tokio::sync::Mutex;
+use tokio::task;
+use tokio::time::timeout;
+
+use blake3::Hash;
+use fs_path::FsyncSafePath;
+use postcard::experimental::max_size::MaxSize;
+use rustls::Connection::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tracing::instrument;
+use x509_parser::nom::Err;
 
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
+use crate::sync::fs_path::MAX_NAME_LENGTH;
+use crate::sync::peer_stream::StreamError;
 
-#[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
-
+const MAX_FSYNC_PACKET_SIZE: usize = 4096;
 #[derive(Debug, Error)]
 pub enum Error {
    #[error(transparent)]
    Io(#[from] std::io::Error),
+   #[error(transparent)]
+   Notify(#[from] notify::Error),
+   #[error(transparent)]
+   Ignore(#[from] ignore::Error),
+   #[error("Peer connection was lost: {0}")]
+   PeerConnectionLost(String),
+   #[error("{0}")]
+   StreamError(String),
+   #[error("Failed to encode or decode data packet")]
+   PostCard(#[from] postcard::Error),
+}
+impl From<WriteError> for Error {
+   fn from(value: WriteError) -> Self {
+      use Error::{PeerConnectionLost, StreamError};
+
+      match value {
+         WriteError::Stopped(var_int) => {
+            StreamError(format!("Stream closed unexpectedly with code:{var_int}"))
+         }
+         WriteError::ConnectionLost(connection_error) => {
+            PeerConnectionLost(connection_error.to_string())
+         }
+         WriteError::ClosedStream => StreamError("Stream closed unexpectedly".to_string()),
+         WriteError::ZeroRttRejected => todo!(
+            "I have to find how I want to handle this and if this would even happen since I never use into_0rtt"
+         ),
+      }
+   }
+}
+impl From<ReadError> for Error {
+   fn from(value: ReadError) -> Self {
+      use Error::{PeerConnectionLost, StreamError};
+      match value {
+         ReadError::Reset(var_int) => {
+            StreamError(format!("Stream closed unexpectedly with code:{var_int}"))
+         }
+         ReadError::ConnectionLost(connection_error) => {
+            PeerConnectionLost(connection_error.to_string())
+         }
+         ReadError::ClosedStream => StreamError("Stream closed unexpectedly".to_string()),
+         ReadError::IllegalOrderedRead => todo!(),
+         ReadError::ZeroRttRejected => todo!(),
+      }
+   }
+}
+impl From<StoppedError> for Error {
+   fn from(value: StoppedError) -> Self {
+      match value {
+         StoppedError::ConnectionLost(connection_error) => todo!(),
+         StoppedError::ZeroRttRejected => todo!(),
+      }
+   }
 }
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Insertion {
-   #[serde(with = "sanitized_path")]
-   path: PathBuf,
-   position: usize,
-   data: Vec<u8>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Deletion {
-   #[serde(with = "sanitized_path")]
-   path: PathBuf,
-   position: usize,
-   end: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Rename {
-   #[serde(with = "sanitized_path")]
-   old_path: PathBuf,
-   #[serde(with = "sanitized_path")]
-   new_path: PathBuf,
-}
-
-/// This enum represents a change for a synced files
-#[derive(Debug, Serialize, Deserialize)]
 enum Event {
-   Insert(Insertion),
-   Delete(Deletion),
-   Rename(Rename),
-   Remove(#[serde(with = "sanitized_path")] PathBuf),
+   Insert {
+      target: FsyncSafePath,
+      position: usize,
+      size: usize,
+   },
+   Delete {
+      target: FsyncSafePath,
+      start: usize,
+      end: usize,
+   },
+   Rename {
+      from: FsyncSafePath,
+      to: FsyncSafePath,
+   },
+   Remove(FsyncSafePath),
 }
-
 #[derive(Debug, Serialize, Deserialize)]
 struct SyncEvent {
+   tree: String,
    changes: Event,
-   hash: Hash,
    timestamp: SystemTime,
-}
-
-struct Metadata {
    hash: Hash,
-   timestamp: SystemTime,
-   size: u64,
 }
 
-trait FileSystemFile: Read + Write + Seek + Send {
-   fn hash(&self) -> Result<Hash>;
-   fn metadata(&self) -> Result<Metadata>;
-}
-trait FileSystem {
-   fn open(&self, path: &PathBuf) -> Result<impl FileSystemFile>;
-   fn create(&self, path: &PathBuf) -> Result<impl FileSystemFile>;
-   fn rename(&self, old_path: &PathBuf, new_path: &PathBuf) -> Result<()>;
-   fn remove(&self, path: &PathBuf) -> Result<()>;
-   fn list(&self, path: &PathBuf) -> Result<Vec<PathBuf>>;
+struct PeerEventStream {
+   tx: SendStream,
+   rx: RecvStream,
+   buffer: Vec<u8>,
+   tree_name: String,
 }
 
-/// Sanitizes a path into a cross-platform, percent-encoded `PathBuf`.
-///
-/// Unsafe characters and `%` are encoded as `%XX`. Unpaired UTF-16
-/// surrogates on Windows are encoded as `%uXXXX`. Valid UTF-8/Unicode is
-/// preserved, and invalid UTF-8 bytes on Unix are encoded byte-by-byte.
-///
-/// The result is always valid UTF-8, so `path.to_str()` is `Some`.
-///
-/// # Policy
-///
-/// Unsafe characters are `%`, control characters, and
-/// `< > : " \ | ? *`.
-///
-/// # Limitations
-///
-/// This does not handle Windows reserved names (`CON`, `NUL`, ...),
-/// trailing spaces or periods, case-insensitive collisions, Unicode
-/// normalization, path length limits, or path traversal (`..`).
-fn sanitize_path(path: PathBuf) -> PathBuf {
-   let mut out: Vec<u8> = Vec::new();
+impl PeerEventStream {
+   fn new(tx: SendStream, rx: RecvStream, tree_name: String) -> Self {
+      Self {
+         tree_name,
+         tx,
+         rx,
+         buffer: Vec::with_capacity(MAX_FSYNC_PACKET_SIZE),
+      }
+   }
+}
 
-   #[cfg(unix)]
-   {
-      // Unix filenames are raw bytes, not guaranteed UTF-8.
-      let bytes = path.as_os_str().as_bytes();
-      let mut i = 0;
-      while i < bytes.len() {
-         match std::str::from_utf8(&bytes[i..]) {
-            Ok(s) => {
-               for ch in s.chars() {
-                  if is_safe_char(ch) {
-                     // Keep safe Unicode as UTF-8 bytes.
-                     let mut buf = [0u8; 4];
-                     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                  } else {
-                     // Encode each UTF-8 byte of the unsafe character.
-                     for &b in ch.encode_utf8(&mut [0u8; 4]).as_bytes() {
-                        write!(out, "%{:02X}", b).expect("write is infallible in this context");
-                     }
-                  }
-               }
+type StreamId = u64;
+
+type StreamHandler = dyn FnOnce(RecvStream, SendStream) -> Box<dyn Future<Output = Result<()>>>;
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Action {
+   ReadFileStreamRequest { tree: String, target: FsyncSafePath },
+   WriteFileStreamRequest { tree: String, target: FsyncSafePath },
+   FileHashStreamRequest { tree: String, target: FsyncSafePath },
+   ListTrees,
+   SubscribeToTree { tree: String },
+   // Add more actions as needed
+}
+#[derive(Debug, Serialize, Deserialize)]
+struct Packet {
+   stream_callback_id: StreamId,
+   action: Action,
+}
+
+struct PacketBuffer {
+   bytes: Vec<u8>,
+   len: usize,
+}
+
+impl PacketBuffer {
+   fn new(capacity: usize) -> Self {
+      Self {
+         bytes: vec![0; capacity],
+         len: 0,
+      }
+   }
+
+   fn writable(&mut self) -> &mut [u8] {
+      &mut self.bytes[self.len..]
+   }
+
+   fn commit_read(&mut self, read: usize) {
+      self.len += read;
+   }
+
+   fn has_pending_data(&self) -> bool {
+      self.len != 0
+   }
+
+   fn is_full(&self) -> bool {
+      self.len == self.bytes.len()
+   }
+
+   fn next_packet(&mut self) -> Result<Option<Packet>> {
+      let (packet, consumed) = match postcard::take_from_bytes::<Packet>(&self.bytes[..self.len]) {
+         Ok((packet, remainder)) => (packet, self.len - remainder.len()),
+         Err(postcard::Error::DeserializeUnexpectedEnd) => return Ok(None),
+         Err(error) => return Err(error.into()),
+      };
+
+      self.bytes.copy_within(consumed..self.len, 0);
+      self.len -= consumed;
+      Ok(Some(packet))
+   }
+
+   fn drain_packets(&mut self) -> Result<Vec<Packet>> {
+      let mut packets = Vec::new();
+      while let Some(packet) = self.next_packet()? {
+         packets.push(packet);
+      }
+      Ok(packets)
+   }
+}
+
+fn handle_read_result(
+   result: std::result::Result<Option<usize>, ReadError>, has_pending_data: bool,
+) -> Result<Option<usize>> {
+   match result {
+      Ok(Some(read)) => Ok(Some(read)),
+      Ok(None) if has_pending_data => Err(Error::StreamError(
+         "Stream closed with an incomplete packet".to_string(),
+      )),
+      Ok(None) => Ok(None),
+      Err(error) => Err(error.into()),
+   }
+}
+#[instrument(skip(peer), err)]
+async fn open_and_route_stream(peer: Connection, packet: Packet) -> Result<()> {
+   use Error::StreamError;
+   let Packet {
+      action,
+      stream_callback_id,
+   } = packet;
+   let (mut tx, mut rx) = peer
+      .open_bi()
+      .await
+      .map_err(|error| StreamError(format!("Failed to open stream: {error}")))?;
+
+   match action {
+      Action::ReadFileStreamRequest { tree, target } => todo!(),
+      Action::WriteFileStreamRequest { tree, target } => todo!(),
+      Action::FileHashStreamRequest { tree, target } => todo!(),
+      Action::ListTrees => todo!(),
+      Action::SubscribeToTree { tree } => todo!(),
+   }
+
+   todo!()
+}
+
+pub async fn start_syncing_with_peer(
+   peer: Connection, local_trees: &'static HashMap<String, PathBuf>,
+) -> Result<()> {
+   use Action::ListTrees;
+   use Error::PeerConnectionLost;
+   use Ordering::Release;
+   use Side::{Client, Server};
+
+   let (mut tx, mut rx) = match peer.side() {
+      Client => peer.accept_bi().await,
+      Server => peer.open_bi().await,
+   }
+   .map_err(|error| PeerConnectionLost(error.to_string()))?;
+
+   let mut packet_buffer = PacketBuffer::new(MAX_FSYNC_PACKET_SIZE);
+   loop {
+      tokio::select! {
+         read = rx.read(packet_buffer.writable()) => {
+            let Some(read) = handle_read_result(read, packet_buffer.has_pending_data())? else {
                break;
+            };
+            packet_buffer.commit_read(read);
+
+            for packet in packet_buffer.drain_packets()? {
+                task::spawn(open_and_route_stream(peer.clone(), packet));
             }
-            Err(e) => {
-               // Preserve valid UTF-8 prefix, encode invalid bytes.
-               let valid_up_to = i + e.valid_up_to();
 
-               if valid_up_to > i {
-                  let s = std::str::from_utf8(&bytes[i..valid_up_to]).unwrap();
-                  for ch in s.chars() {
-                     if is_safe_char(ch) {
-                        let mut buf = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                     } else {
-                        for &b in ch.encode_utf8(&mut [0u8; 4]).as_bytes() {
-                           write!(out, "%{:02X}", b).expect("write is infallible in this context");
-                        }
-                     }
-                  }
-                  i = valid_up_to;
-               }
-
-               let err_len = e.error_len().unwrap_or(1).min(bytes.len() - i);
-
-               for &b in &bytes[i..i + err_len] {
-                  write!(out, "%{:02X}", b).expect("write is infallible in this context");
-               }
-               i += err_len;
+            if packet_buffer.is_full() {
+               return Err(Error::StreamError(
+                  "Packet exceeds the maximum buffer size".to_string(),
+               ));
             }
          }
+         // Add other select branches here.
       }
    }
 
-   #[cfg(windows)]
-   {
-      // Windows filenames are UTF-16; decode and re-encode as UTF-8.
-      for res in char::decode_utf16(path.as_os_str().encode_wide()) {
-         match res {
-            Ok(ch) if is_safe_char(ch) => {
-               let mut buf = [0u8; 4];
-               out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-            }
-            Ok(ch) => {
-               for &b in ch.encode_utf8(&mut [0u8; 4]).as_bytes() {
-                  write!(out, "%{:02X}", b).expect("write is infallible in this context");
-               }
-            }
-            Err(e) => write!(out, "%u{:04X}", e.unpaired_surrogate())
-               .expect("write is infallible in this context"),
-         }
-      }
-   }
-
-   let s = std::str::from_utf8(&out).expect("sanitized path is valid UTF-8");
-   PathBuf::from(s)
-}
-
-mod sanitized_path {
-   use std::path::PathBuf;
-
-   use serde::{Deserialize, Deserializer, Serializer};
-
-   use super::sanitize_path;
-
-   pub fn serialize<S>(path: &PathBuf, serializer: S) -> Result<S::Ok, S::Error>
-   where
-      S: Serializer,
-   {
-      let sanitized = sanitize_path(path.clone());
-      serializer.serialize_str(
-         sanitized
-            .to_str()
-            .expect("sanitized path is valid UTF-8"),
-      )
-   }
-
-   pub fn deserialize<'de, D>(deserializer: D) -> Result<PathBuf, D::Error>
-   where
-      D: Deserializer<'de>,
-   {
-      PathBuf::deserialize(deserializer)
-   }
-}
-
-/// Policy knob: characters that are unsafe on either Windows or Unix.
-/// `%` is intentionally unsafe so encoded sequences stay unambiguous.
-const fn is_safe_char(ch: char) -> bool {
-   ch != '%' && !ch.is_control() && !matches!(ch, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*')
-}
-
-#[cfg(test)]
-mod tests {
-   use super::*;
-   #[cfg(unix)]
-   use std::os::unix::ffi::OsStringExt;
-   use std::path::PathBuf;
-
-   #[test]
-   fn encodes_windows_invalid_chars() {
-      let path = PathBuf::from("a<b>c:d\"e|f?g*h\\i");
-      assert_eq!(
-         sanitize_path(path),
-         PathBuf::from("a%3Cb%3Ec%3Ad%22e%7Cf%3Fg%2Ah%5Ci")
-      );
-   }
-
-   #[test]
-   fn encodes_percent() {
-      assert_eq!(sanitize_path(PathBuf::from("a%b")), PathBuf::from("a%25b"));
-   }
-
-   #[test]
-   fn encodes_control_chars() {
-      assert_eq!(
-         sanitize_path(PathBuf::from("a\0b\nc")),
-         PathBuf::from("a%00b%0Ac")
-      );
-   }
-
-   #[test]
-   fn keeps_unicode() {
-      assert_eq!(
-         sanitize_path(PathBuf::from("café/日本/🦀")),
-         PathBuf::from("café/日本/🦀")
-      );
-   }
-
-   #[test]
-   fn keeps_safe_punctuation() {
-      assert_eq!(
-         sanitize_path(PathBuf::from("a b.c-d_e")),
-         PathBuf::from("a b.c-d_e")
-      );
-   }
-
-   #[test]
-   fn empty_path() {
-      assert_eq!(sanitize_path(PathBuf::from("")), PathBuf::from(""));
-   }
-
-   #[cfg(unix)]
-   #[test]
-   fn encodes_invalid_utf8() {
-      let path = PathBuf::from(OsString::from_vec(vec![0x61, 0xFF, 0x62]));
-      assert_eq!(sanitize_path(path), PathBuf::from("a%FFb"));
-   }
-
-   #[cfg(windows)]
-   #[test]
-   fn encodes_unpaired_surrogate() {
-      let path = PathBuf::from(OsString::from_wide(&[0xD800]));
-      assert_eq!(sanitize_path(path), PathBuf::from("%uD800"));
-   }
+   Ok(())
 }

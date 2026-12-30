@@ -1,6 +1,7 @@
 mod config;
 pub mod fs_watcher;
 pub mod p2p;
+mod sync;
 pub use crate::config::Config;
 
 use std::{fs::create_dir_all, path::PathBuf, sync::LazyLock};
