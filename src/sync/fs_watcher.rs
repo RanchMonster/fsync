@@ -9,12 +9,10 @@ use notify::{Event, RecommendedWatcher, Watcher};
 
 use std::{
    collections::{HashMap, HashSet},
-   ops::{Deref, DerefMut},
    path::{Path, PathBuf},
-   sync::{Arc, LazyLock, OnceLock},
+   sync::Arc,
    time::Duration,
 };
-use thiserror::Error;
 use tokio::{
    sync::{Mutex, OnceCell, broadcast, mpsc},
    task::{self},
@@ -222,7 +220,7 @@ impl RouterWorker {
          |path: PathBuf, parent: PathBuf| {
             let mut builder = GitignoreBuilder::new(parent);
             if let Some(error) = builder.add(path) {
-               return Err(error.into());
+               return Err(error);
             }
 
             builder.build()

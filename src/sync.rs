@@ -2,33 +2,21 @@ mod fs_path;
 mod fs_watcher;
 mod peer_stream;
 
-use std::collections::hash_map::Keys;
-use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use quinn::{Connection, Side, StoppedError, VarInt};
-use quinn::{ReadError, ReadExactError, ReadToEndError, RecvStream};
+use quinn::{Connection, Side, StoppedError};
+use quinn::{ReadError, RecvStream};
 use quinn::{SendStream, WriteError};
 
-use tokio::sync::Mutex;
 use tokio::task;
-use tokio::time::timeout;
 
 use blake3::Hash;
 use fs_path::FsyncSafePath;
-use postcard::experimental::max_size::MaxSize;
-use rustls::Connection::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::instrument;
-use x509_parser::nom::Err;
-
-use crate::sync::fs_path::MAX_NAME_LENGTH;
-use crate::sync::peer_stream::StreamError;
 
 const MAX_FSYNC_PACKET_SIZE: usize = 4096;
 #[derive(Debug, Error)]
@@ -83,7 +71,7 @@ impl From<ReadError> for Error {
 impl From<StoppedError> for Error {
    fn from(value: StoppedError) -> Self {
       match value {
-         StoppedError::ConnectionLost(connection_error) => todo!(),
+         StoppedError::ConnectionLost(_connection_error) => todo!(),
          StoppedError::ZeroRttRejected => todo!(),
       }
    }
@@ -221,33 +209,32 @@ async fn open_and_route_stream(peer: Connection, packet: Packet) -> Result<()> {
    use Error::StreamError;
    let Packet {
       action,
-      stream_callback_id,
+      stream_callback_id: _,
    } = packet;
-   let (mut tx, mut rx) = peer
+   let (_tx, _rx) = peer
       .open_bi()
       .await
       .map_err(|error| StreamError(format!("Failed to open stream: {error}")))?;
 
    match action {
-      Action::ReadFileStreamRequest { tree, target } => todo!(),
-      Action::WriteFileStreamRequest { tree, target } => todo!(),
-      Action::FileHashStreamRequest { tree, target } => todo!(),
+      Action::ReadFileStreamRequest { tree: _, target: _ } => todo!(),
+      Action::WriteFileStreamRequest { tree: _, target: _ } => todo!(),
+      Action::FileHashStreamRequest { tree: _, target: _ } => todo!(),
       Action::ListTrees => todo!(),
-      Action::SubscribeToTree { tree } => todo!(),
+      Action::SubscribeToTree { tree: _ } => todo!(),
    }
 
    todo!()
 }
 
 pub async fn start_syncing_with_peer(
-   peer: Connection, local_trees: &'static HashMap<String, PathBuf>,
+   peer: Connection, _local_trees: &'static HashMap<String, PathBuf>,
 ) -> Result<()> {
-   use Action::ListTrees;
    use Error::PeerConnectionLost;
-   use Ordering::Release;
+
    use Side::{Client, Server};
 
-   let (mut tx, mut rx) = match peer.side() {
+   let (_tx, mut rx) = match peer.side() {
       Client => peer.accept_bi().await,
       Server => peer.open_bi().await,
    }

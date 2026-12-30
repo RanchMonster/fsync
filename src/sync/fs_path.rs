@@ -1,5 +1,5 @@
+use std::io::Write;
 use std::path::Path;
-use std::{io::Write, path::PathBuf};
 
 use postcard::experimental::max_size::MaxSize;
 use serde::{Deserialize, Serialize};
